@@ -29,7 +29,7 @@ from math import gcd
 
 from .config import (
     DEFAULT_MODEL, DEFAULT_KARAOKE_MODEL, DEMUCS_MODELS,
-    ROFORMER_SEGMENT_SIZE, ROFORMER_STEM_MODEL, SAMPLE_RATE,
+    ROFORMER_OVERLAP, ROFORMER_SEGMENT_SIZE, ROFORMER_STEM_MODEL, SAMPLE_RATE,
 )
 
 MODEL_DIR = os.path.expanduser("~/.cache/audio-separator-models")
@@ -99,6 +99,89 @@ def _load_stems(paths: dict[str, str], target_sr: int, _log) -> dict[str, np.nda
     return stems
 
 
+def _load_mix(input_path: str, target_sr: int) -> np.ndarray:
+    """Load the original stereo mix, resampled to *target_sr*."""
+    audio, sr = sf.read(input_path, dtype="float64", always_2d=False)
+    audio = _ensure_stereo(audio)
+    return _resample_if_needed(audio, sr, target_sr)
+
+
+def _fit_stem_gains(
+    stems: dict[str, np.ndarray],
+    mix: np.ndarray,
+    _log,
+    max_rows: int = 1_500_000,
+) -> dict[str, float]:
+    """Find the per-stem gain that makes ``sum(gain_i * stem_i) ~= mix``.
+
+    audio-separator normalizes every stem file independently
+    (``normalization_threshold``), so a stem whose peak overshoots full scale
+    is scaled by a different factor than its neighbours: the sum no longer
+    reconstructs the original mix and the mixer's fixed routing gains then
+    produce a section-dependent balance.  One least-squares scalar per stem
+    restores the original balance.
+
+    Lead and backing vocals share one gain on purpose: the two are near
+    collinear (backing = vocal − lead), so fitting them separately would only
+    trade level between them and change the lead/backing balance the karaoke
+    model produced.
+    """
+    names = list(stems)
+    if not names:
+        return {}
+
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        groups.setdefault("vocals" if name in ("vocals", "backing") else name,
+                          []).append(name)
+    group_names = list(groups)
+
+    n = min([mix.shape[0]] + [stems[k].shape[0] for k in names])
+    step = max(1, n // max_rows)
+
+    columns = []
+    for group in group_names:
+        column = np.zeros(len(range(0, n, step)))
+        for member in groups[group]:
+            column = column + 0.5 * (stems[member][:n:step, 0]
+                                     + stems[member][:n:step, 1])
+        columns.append(column)
+    a = np.column_stack(columns)
+    b = 0.5 * (mix[:n:step, 0] + mix[:n:step, 1])
+
+    if not np.any(b):
+        return {k: 1.0 for k in names}
+
+    gains, *_ = np.linalg.lstsq(a, b, rcond=None)
+    # A fitted factor outside ±12 dB means the separation is broken (a missing
+    # or duplicated stem), not that the level is wrong — don't amplify blind.
+    gains = np.clip(gains, 0.25, 4.0)
+
+    residual_before = np.linalg.norm(b - a.sum(axis=1)) / np.linalg.norm(b)
+    residual_after = np.linalg.norm(b - a @ gains) / np.linalg.norm(b)
+    _log(
+        "  Stem gain fit: residual "
+        f"{20 * np.log10(residual_before + 1e-12):.1f} dB → "
+        f"{20 * np.log10(residual_after + 1e-12):.1f} dB"
+    )
+    by_group = {g: float(v) for g, v in zip(group_names, gains)}
+    for group, gain in by_group.items():
+        members = "+".join(groups[group])
+        _log(f"    {members:<16} ×{gain:.3f} ({20 * np.log10(gain):+.1f} dB)")
+
+    return {name: by_group["vocals" if name in ("vocals", "backing") else name]
+            for name in names}
+
+
+def _apply_stem_gains(
+    stems: dict[str, np.ndarray], gains: dict[str, float]
+) -> None:
+    """Scale stems in place so that they sum back to the original mix."""
+    for name, gain in gains.items():
+        if name in stems and abs(gain - 1.0) > 1e-3:
+            stems[name] = stems[name] * gain
+
+
 def _run_roformer(model_file: str, input_path: str, out_dir: str, overlap: int) -> dict[str, str]:
     """Run one audio-separator model; return {stem name (lowercase): path}.
 
@@ -139,17 +222,23 @@ def _stem_paths(files) -> dict[str, str]:
 
 def _separate_roformer(input_path, karaoke_model, temp_dir, target_sr, _log) -> StemData:
     _log(f"Separating 6 stems with {ROFORMER_STEM_MODEL} (slow on CPU)...")
-    paths = _run_roformer(ROFORMER_STEM_MODEL, input_path, temp_dir, overlap=2)
+    paths = _run_roformer(ROFORMER_STEM_MODEL, input_path, temp_dir, overlap=ROFORMER_OVERLAP)
 
     _log(f"Splitting lead / backing vocals with {karaoke_model}...")
     kara_dir = os.path.join(temp_dir, "karaoke", os.path.splitext(karaoke_model)[0])
-    kara = _run_roformer(karaoke_model, paths["vocals"], kara_dir, overlap=2)
+    kara = _run_roformer(karaoke_model, paths["vocals"], kara_dir, overlap=ROFORMER_OVERLAP)
     # Karaoke models output "vocals" (lead) and "instrumental" (= everything
     # else, which here is only the backing vocals since the input is a vocal stem).
     paths["vocals"] = kara["vocals"]
     paths["backing"] = kara["instrumental"]
 
     st = _load_stems(paths, target_sr, _log)
+
+    # Restore the original stem balance after audio-separator's per-stem
+    # normalization (both the 6-stem pass and the karaoke pass).
+    mix = _load_mix(input_path, target_sr)
+    _apply_stem_gains(st, _fit_stem_gains(st, mix, _log))
+
     _log("Stem separation complete.")
     return StemData(
         vocals=st["vocals"], drums=st["drums"], bass=st["bass"], other=st["other"],
@@ -192,6 +281,11 @@ def _separate_demucs(input_path, model_name, temp_dir, target_sr, _log) -> StemD
 
     names = ["vocals", "drums", "bass", "other"]
     st = _load_stems({n: os.path.join(stem_dir, f"{n}.wav") for n in names}, target_sr, _log)
+
+    # Same balance restore as the RoFormer path.
+    mix = _load_mix(input_path, target_sr)
+    _apply_stem_gains(st, _fit_stem_gains(st, mix, _log))
+
     _log("Stem separation complete.")
     return StemData(
         vocals=st["vocals"], drums=st["drums"], bass=st["bass"], other=st["other"],

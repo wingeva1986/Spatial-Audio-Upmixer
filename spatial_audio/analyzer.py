@@ -171,10 +171,9 @@ def adapt_preset(
         p.other_side_gain = max(p.other_side_gain - 0.08, 0.40)
         p.other_rear_gain = max(p.other_rear_gain - 0.05, 0.25)
 
-    # --- Compressed / loud material → slightly lower peak target ---
-    if analysis.dynamic_range_db < 12.0:
-        p.target_peak_dbfs = -1.5
-    elif analysis.dynamic_range_db > 30.0:
-        p.target_peak_dbfs = -0.5
+    # Delivery level is deliberately NOT adapted here: the whole point of
+    # normalizing to a fixed LUFS target is that every track ends up at the
+    # same level.  Varying the peak target (±0.5 dB) per track was one more
+    # source of level drift between files.
 
     return p

@@ -176,7 +176,7 @@ class Encoder:
 
         # Downmix
         _log("Downmixing 7.1.4 → 5.1...")
-        audio_51 = downmix_714_to_51(audio_714)
+        audio_51 = downmix_714_to_51(audio_714, sample_rate)
 
         tmp_dir = tempfile.mkdtemp(prefix="spatial_enc51_")
         tmp_wav = os.path.join(tmp_dir, "mix_51.wav")

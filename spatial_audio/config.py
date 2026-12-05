@@ -99,9 +99,12 @@ class MixPreset:
     backing_level_db: float = -1.5
     backing_side_gain: float = 0.25       # → SL/SR, around the listener
     backing_rear_gain: float = 0.10       # → BL/BR
-    backing_height_gain: float = 0.20     # >500 Hz → TFL/TFR
+    backing_height_gain: float = 0.12     # >500 Hz → TFL/TFR
     backing_top_rear_gain: float = 0.0    # >500 Hz → TBL/TBR (top, behind)
-    backing_front_bleed: float = 0.50     # keeps them tied to the lead in FL/FR
+    # 0.50 used to put a near-copy of the lead back into FL/FR: the two were
+    # only 0–8 ms apart and comb-filtered the vocal, which reads as a vocal
+    # that swells and ducks phrase by phrase.  Keep it well below 0.5.
+    backing_front_bleed: float = 0.18     # keeps them tied to the lead in FL/FR
 
     # Guitar / piano (RoFormer only)
     guitar_front_gain: float = 0.55       # → FL/FR
@@ -112,9 +115,21 @@ class MixPreset:
     # Surround delay
     surround_delay_ms: float = 15.0       # Haas-effect delay for surrounds
     rear_extra_delay_ms: float = 8.0      # Additional delay for BL/BR vs SL/SR
+    # Backing vocals are mostly lead leakage, so any extra delay on them turns
+    # into comb filtering against the lead → keep them time-aligned.
+    backing_delay_ms: float = 0.0
 
-    # Normalization
-    target_peak_dbfs: float = -1.0        # Peak normalize to this level
+    # ------------------------------------------------------------------
+    # Delivery level
+    # ------------------------------------------------------------------
+    # Loudness (BS.1770), not peak.  Peak normalization keyed the whole file's
+    # gain on a single sample, so the delivered level followed the crest
+    # factor and the LFE content — the "忽大忽小" between tracks.  A fixed LUFS
+    # target puts every delivered file at the same level.
+    target_lufs: float = -18.0            # integrated loudness (7.1.4 and 5.1)
+    true_peak_dbtp: float = -1.0          # true-peak ceiling
+    lfe_trim_db: float = -10.0            # LFE plays +10 dB → record it 10 dB down
+    target_peak_dbfs: float = -1.0        # fallback only (no FFmpeg available)
 
     # Quality
     fir_taps: int = FIR_TAPS
@@ -165,9 +180,16 @@ DEFAULT_KARAOKE_MODEL = KARAOKE_MODELS[0]      # lead vocal vs backing vocals / 
 # Frames per chunk for models whose default chunk is too long: on Apple MPS the
 # attention matrix grows with the square of it (becruily: ~11 s chunks need
 # >2 GB per attention call and swap a 16 GB Mac; 256 frames ≈ 2.6 s).
-ROFORMER_SEGMENT_SIZE = {
-    "mel_band_roformer_karaoke_becruily.ckpt": 256,
-}
+#
+# WARNING: shrinking the segment size below what the model was trained with
+# makes the per-chunk estimates differ, and every chunk boundary then shows up
+# as a level step.  Only lower it (512, not 256) if MPS runs out of memory.
+ROFORMER_SEGMENT_SIZE: dict[str, int] = {}
+
+# Prediction windows averaged at every position.  2 only crossfades two chunk
+# estimates — the old value.  8 is the RoFormer YAML default and is what
+# smooths chunk-to-chunk differences into a constant level.
+ROFORMER_OVERLAP = 8
 
 SEPARATION_MODELS = {
     "roformer": "BS-RoFormer 6 stems + lead/backing split (best, slow on CPU)",

@@ -50,8 +50,9 @@ from .dsp.crossover import Crossover
 from .dsp.decorrelation import DecorrelationBank
 from .dsp.utils import (
     to_mono, mid_side, get_left, get_right,
-    peak_normalize, soft_clip, apply_delay, match_lengths,
+    db_to_linear, apply_delay, match_lengths,
 )
+from .loudness import loudness_normalize
 from .separator import StemData
 
 
@@ -163,7 +164,9 @@ def mix_to_714(
         output[:, CH_FL] += back_l * preset.backing_front_bleed
         output[:, CH_FR] += back_r * preset.backing_front_bleed
 
-        rear_delay = preset.rear_extra_delay_ms
+        # Backing vocals are mostly lead leakage: delaying them against the
+        # lead comb-filters the vocal, so backing_delay_ms defaults to 0.
+        rear_delay = preset.backing_delay_ms
         output[:, CH_BL] += decorr.process_blended(
             apply_delay(back_l * preset.backing_rear_gain, rear_delay, sr),
             D_BL, blend=DECORR_BLEND_SURROUND,
@@ -334,22 +337,44 @@ def mix_to_714(
             output[:, CH_TFR] += decorr.process_blended(pno_air, D_TFR, blend=DECORR_BLEND_HEIGHT)
 
     # ------------------------------------------------------------------
-    # 5. Post-processing
+    # 5. Post-processing — LFE calibration + loudness normalization
     # ------------------------------------------------------------------
-    _log("  Normalizing & limiting...")
+    _log("  Calibrating LFE & normalizing loudness...")
 
-    # Soft-clip to prevent harsh clipping before normalization
-    output = soft_clip(output, threshold=0.95)
+    # The LFE channel is reproduced +10 dB in a calibrated 7.1.4 layout
+    # (Dolby / ITU-R BS.775), so what is recorded into it must sit 10 dB below
+    # the mains.  Without this trim the LFE owns the peak of the file and the
+    # whole mix is scaled down to protect it.  Set lfe_trim_db = 0 if the
+    # renderer does not apply the LFE gain.
+    output[:, CH_LFE] *= db_to_linear(preset.lfe_trim_db)
 
-    # Peak normalize
-    output = peak_normalize(output, target_dbfs=preset.target_peak_dbfs)
+    # One constant gain for the whole file, so the level no longer breathes
+    # with the arrangement.  soft_clip() is deliberately gone: a per-sample
+    # clipper is a content-dependent gain stage — the very thing that made the
+    # level pump.  The true-peak ceiling keeps the file legal instead.
+    sample_peak = float(np.max(np.abs(output)))
+    if sample_peak > 0.99:
+        output *= 0.99 / sample_peak
+
+    output = loudness_normalize(
+        output,
+        sr,
+        target_lufs=preset.target_lufs,
+        ceiling_dbtp=preset.true_peak_dbtp,
+        fallback_peak_dbfs=preset.target_peak_dbfs,
+        log=_log,
+    )
 
     _log(f"  Mix complete: {output.shape[0]} samples × {output.shape[1]} channels")
 
     return output, sr
 
 
-def downmix_714_to_51(audio_714: np.ndarray) -> np.ndarray:
+def downmix_714_to_51(
+    audio_714: np.ndarray,
+    sample_rate: int | None = None,
+    target_lufs: float = -18.0,
+) -> np.ndarray:
     """Fold down a 7.1.4 mix to 5.1 for compatibility.
 
     Standard downmix coefficients (ITU-R BS.775):
@@ -364,6 +389,11 @@ def downmix_714_to_51(audio_714: np.ndarray) -> np.ndarray:
     ----------
     audio_714 : np.ndarray
         Shape ``(N, 12)``.
+    sample_rate : int, optional
+        When given, the fold-down is brought to *target_lufs* so the 5.1 file
+        matches the 7.1.4 master instead of getting its own peak gain.
+    target_lufs : float
+        Loudness target used when *sample_rate* is given.
 
     Returns
     -------
@@ -406,6 +436,9 @@ def downmix_714_to_51(audio_714: np.ndarray) -> np.ndarray:
         + 0.500 * audio_714[:, CH_TBR]
     )
 
-    # Re-normalize
-    out = peak_normalize(out, target_dbfs=-1.0)
+    # The fold-down must land at the same loudness as the 7.1.4 master.
+    # Re-normalizing its peak (what v1–v3 did) gave the 5.1 file its own,
+    # different level — one more way the "same" song changed volume.
+    if sample_rate is not None:
+        out = loudness_normalize(out, sample_rate, target_lufs=target_lufs)
     return out
